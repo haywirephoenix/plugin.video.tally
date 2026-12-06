@@ -30,7 +30,6 @@ class SyncUITestCase(unittest.TestCase):
         self.kodi = mock.MagicMock()
         self.kodi.Monitor.return_value.abortRequested.return_value = False
         self.kodi.Monitor.return_value.waitForAbort.return_value = False
-        self.kodi.getInfoLabel.return_value = "192.168.1.5"
         self.gui = mock.MagicMock()
         self.gui.Dialog.return_value = self.dialog
 
@@ -45,6 +44,7 @@ class SyncUITestCase(unittest.TestCase):
                       mock.patch.object(common, "setting_bool", lambda key, default=False: True),
                       mock.patch.object(common, "setting_int", lambda key, default=0: default),
                       mock.patch.object(common, "sync_name", lambda: "TV"),
+                      mock.patch.object(common, "network_address", lambda: "192.168.1.5"),
                       mock.patch.object(common, "home_property", prop),
                       mock.patch.object(common, "clear_home_property", lambda name: self.props.pop(name, None)),
                       mock.patch.object(common, "notify", self.notes.append)):

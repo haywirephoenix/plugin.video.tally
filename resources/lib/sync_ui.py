@@ -74,7 +74,7 @@ def _show_code(dialog):
         dialog.ok(common.ADDON_NAME, "Tally's service didn't answer. Try again in a moment.")
         return
     common.clear_home_property(common.PROP_SYNC_PAIRED)
-    address = xbmc.getInfoLabel("Network.IPAddress")
+    address = common.network_address()
     text = ("On the other device, choose Pair a device, then Enter another device's code, and pick "
             "[B]{}[/B]{}.[CR][CR]Code: [B]{} {}[/B]").format(
         common.sync_name(), " ({})".format(address) if address else "", code[:3], code[3:])

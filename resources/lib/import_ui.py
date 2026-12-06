@@ -77,8 +77,8 @@ def _receive(masks):
     except OSError as exc:
         raise ValueError("couldn't open the page to send it from ({})".format(exc))
     try:
-        address = xbmc.getInfoLabel("Network.IPAddress")
-        if not address or address.startswith("127."):
+        address = common.network_address()
+        if not address:
             raise ValueError("this device has no network address")
         text = ("On a phone or computer on the same network, open[CR][B]{}[/B][CR]"
                 "and send the export from there.").format(receiver.url(address))

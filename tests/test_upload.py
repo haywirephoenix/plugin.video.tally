@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 for name in ("xbmc", "xbmcaddon", "xbmcgui", "xbmcplugin", "xbmcvfs"):
     sys.modules.setdefault(name, mock.MagicMock())
 
-from resources.lib import import_ui, upload  # noqa: E402
+from resources.lib import common, import_ui, upload  # noqa: E402
 
 NETFLIX = b'\xef\xbb\xbfTitle,Date\n"Sahara","11/28/26"\n'
 
@@ -76,7 +76,9 @@ class ImportDialogTest(unittest.TestCase):
         self.kodi.Monitor.return_value.abortRequested.return_value = False
         self.progress = self.gui.DialogProgress.return_value
         self.progress.iscanceled.return_value = False
+        self.address = "192.168.1.5"
         for patch in (mock.patch.object(import_ui, "xbmc", self.kodi),
+                      mock.patch.object(common, "network_address", lambda: self.address),
                       mock.patch.object(import_ui, "xbmcgui", self.gui),
                       mock.patch.object(upload, "PORT", 0)):
             patch.start()
@@ -106,9 +108,27 @@ class ImportDialogTest(unittest.TestCase):
         self.progress.close.assert_called_once()
 
     def test_no_network(self):
-        self.kodi.getInfoLabel.return_value = ""
+        self.address = ""
         with self.assertRaises(ValueError):
             import_ui._receive([".csv"])
+
+
+class NetworkAddressTest(unittest.TestCase):
+    def address(self, routed, label):
+        with mock.patch.object(common, "_routed_address", lambda: routed), \
+                mock.patch.object(common.xbmc, "getInfoLabel", lambda name: label):
+            return common.network_address()
+
+    def test_kodi_busy(self):
+        self.assertEqual(self.address("192.168.1.239", "Busy"), "192.168.1.239")
+        self.assertEqual(self.address("", "Busy"), "")
+        self.assertEqual(self.address("", "192.168.1.7"), "192.168.1.7")
+        self.assertEqual(self.address("", "127.0.0.1"), "")
+
+    def test_routed(self):
+        address = common._routed_address()
+        self.assertTrue(address == "" or common._IPV4.match(address))
+        self.assertFalse(address.startswith("127."))
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@
 
 import json
 import os
+import re
+import socket
 from urllib.parse import urlencode
 
 import xbmc
@@ -87,6 +89,35 @@ def log(message, level=xbmc.LOGDEBUG):
 
 def notify(message, heading=None, time_ms=4000):
     xbmcgui.Dialog().notification(heading or ADDON_NAME, message, ADDON_ICON, time_ms)
+
+
+_IPV4 = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+def _routed_address():
+    """The address this device reaches the network from: a UDP socket "connected" towards a
+    private address (nothing is sent) says which of its addresses it would use; "" when none."""
+    for target in ("10.255.255.255", "192.168.255.255", "172.31.255.255"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect((target, 1))
+                address = sock.getsockname()[0]
+        except OSError:
+            continue
+        if _IPV4.match(address) and not address.startswith(("127.", "0.")):
+            return address
+    return ""
+
+
+def network_address():
+    """This device's address on the home network, for a phone or another device to reach it; ""
+    when it has none. Kodi's Network.IPAddress label only when the network doesn't say: Kodi
+    gives "Busy" while it works that label out."""
+    address = _routed_address()
+    if address:
+        return address
+    label = xbmc.getInfoLabel("Network.IPAddress")
+    return label if _IPV4.match(label or "") and not label.startswith(("127.", "0.")) else ""
 
 
 def open_url(url, prompt):
