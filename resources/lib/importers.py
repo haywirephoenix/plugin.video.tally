@@ -23,7 +23,12 @@ A definition's "detect" names columns an export has all of to be recognised as i
 "detect_any" columns it has at least one of.
 
 Record fields: kind ("movie", "tv", "season" or "episode"; other rows are skipped), tmdb, imdb,
-tvdb, title, year, poster, season, episode, status (planning, in_progress, paused, completed,
+tvdb, title, titles (other titles to match it by on TMDb, when the title isn't found), year,
+poster, season, episode, episode_title (an episode's name, matched on TMDb when it has no
+number; its season too when that is missing), label (what to call it when neither its reading
+nor its fallback is found),
+fallback (a dict of fields reading the entry another way, tried when it isn't found: a
+Netflix title that may be a movie or a show's episode), status (planning, in_progress, paused, completed,
 dropped), position, duration (seconds), progress (percent watched: the position, when there is
 a duration and no position), watched_at, added_at, updated_at (epoch seconds).
 Episode and season rows are identified by their show's ids; their title, year and poster are
@@ -33,18 +38,21 @@ null: the title keeps no status).
 """
 
 import calendar
+import collections
 import csv
 import io
 import json
 import os
 import re
 import time
+import unicodedata
 import zipfile
 
 from . import model
 
-FIELDS = ("kind", "tmdb", "imdb", "tvdb", "title", "year", "poster", "season", "episode", "status",
-          "position", "duration", "progress", "watched_at", "added_at", "updated_at")
+FIELDS = ("kind", "tmdb", "imdb", "tvdb", "title", "titles", "year", "poster", "season", "episode",
+          "episode_title", "label", "fallback", "status", "position", "duration", "progress", "watched_at", "added_at",
+          "updated_at")
 KINDS = ("movie", "tv", "season", "episode")
 TALLY_STATUSES = {"planning": model.STATUS_PLANNING, "in_progress": model.STATUS_IN_PROGRESS,
                   "completed": model.STATUS_COMPLETED}
@@ -311,7 +319,174 @@ class JsonImporter(Importer):
         return self._rows(text)
 
 
-FORMATS = {"csv": CsvImporter, "json": JsonImporter}
+class NetflixImporter(CsvImporter):
+    """Netflix's viewing history (Account, Profile, Viewing activity, Download all): a Title and a
+    Date per play, an episode's title being "Show: Season 2: Episode name". Its rows are given as
+    columns kind, title, titles (JSON), season, episode, episode_title and watched_at, for the
+    definition's fields.
+
+    A title is an episode's when one of its parts (after the first, before the last) names a
+    season: "Season 2", "Series 2", "Part 2", "Volume 2", "Vol. 2", "Book 2", "Limited Series"
+    (season 1), or the show's name (or its first words) and a number ("Stranger Things 5"). Without
+    one, a title is an episode's when what comes before its last parts is a show named so by
+    another title, or is shared by more than one title ("Wellmania: The Cleanse"): its season is
+    then unknown. Other titles are movies. A show's titles to match it by on TMDb are its name and
+    each ending of it after a colon ("Masterpiece Classic: Downton Abbey", then "Downton Abbey").
+    Each reading of an ambiguous title has the other as its fallback: a show's episode found by
+    the title's start can be a movie ("Ricky Gervais: SuperNature"), and a movie with a colon a
+    show's episode ("Breeders: No Sleep", "Detectorists: Episode 1"). The row's label is the title.
+    Dates are month first (US) unless one of them can't be ("28/11/26"), and two-digit years are
+    20xx; a play is at noon UTC of its day. Titles with no show name (": Episode 9") are left out.
+    """
+
+    _SEASON = re.compile(r"^(?:season|series|part|volume|vol\.?|book|collection)\s+(\d+)$", re.IGNORECASE)
+    _LIMITED = re.compile(r"^(?:limited series|miniseries|mini-series)$", re.IGNORECASE)
+    _PART = re.compile(r"^(?:part|pt\.?)\s+\w+$", re.IGNORECASE)
+    _DATE = re.compile(r"^\s*(\d{1,4})[/.-](\d{1,2})[/.-](\d{1,4})\s*$")
+
+    def _season(self, show, part):
+        """The season number a title's part names, or None."""
+        match = self._SEASON.match(part)
+        if match:
+            return int(match.group(1))
+        if self._LIMITED.match(part):
+            return 1
+        words = part.split()
+        if len(words) >= 2 and words[-1].isdigit():
+            head = " ".join(words[:-1]).lower()
+            if (show.lower() + " ").startswith(head + " "):
+                return int(words[-1])
+        return None
+
+    @staticmethod
+    def _date_order(dates):
+        """"mdy", "dmy" or "ymd" for a file's dates."""
+        first, second = [], []
+        for date in dates:
+            match = NetflixImporter._DATE.match(date)
+            if match:
+                if len(match.group(1)) == 4:
+                    return "ymd"
+                first.append(int(match.group(1)))
+                second.append(int(match.group(2)))
+        return "dmy" if any(n > 12 for n in first) and not any(n > 12 for n in second) else "mdy"
+
+    @classmethod
+    def _time(cls, date, order):
+        match = cls._DATE.match(date)
+        if not match:
+            return _to_time(date) if date.strip() else None
+        a, b, c = (int(n) for n in match.groups())
+        y, mo, d = {"ymd": (a, b, c), "dmy": (c, b, a), "mdy": (c, a, b)}[order]
+        if y < 100:
+            y += 2000
+        try:
+            return float(calendar.timegm((y, mo, d, 12, 0, 0)))
+        except (ValueError, OverflowError):
+            return None
+
+    def rows(self, text):
+        plays = [(row.get("Title") or "", row.get("Date") or "") for row in super().rows(text)]
+        order = self._date_order(date for _, date in plays)
+        split = {title: [p.strip() for p in title.split(": ")] for title, _ in plays}
+        found = {}  # title -> (show, season, episode name)
+        for title, parts in split.items():
+            for i in range(1, len(parts) - 1):
+                season = self._season(": ".join(parts[:i]), parts[i])
+                if season is not None:
+                    found[title] = (": ".join(parts[:i]), season, ": ".join(parts[i + 1:]))
+                    break
+        shows = {show for show, _, _ in found.values()}
+        shared = collections.Counter(": ".join(parts[:k]) for title, parts in split.items()
+                                     if title not in found for k in range(1, len(parts)))
+        guessed = set()
+        for title, parts in split.items():
+            if title in found or len(parts) < 2:
+                continue
+            # "Part 2" alone is the end of an episode's name ("Psych: Pilot: Part 2"), not a name.
+            ks = [k for k in range(len(parts) - 1, 0, -1)
+                  if not (k == len(parts) - 1 and self._PART.match(parts[k]))]
+            for test in (lambda prefix: prefix in shows, lambda prefix: shared[prefix] > 1):
+                k = next((k for k in ks if test(": ".join(parts[:k]))), None)
+                if k:
+                    found[title] = (": ".join(parts[:k]), None, ": ".join(parts[k:]))
+                    guessed.add(title)
+                    break
+
+        for title, date in plays:
+            when = self._time(date, order)
+            row = {"watched_at": "" if when is None else str(when)}
+            if not split[title][0]:
+                continue  # Netflix lost the show's name
+            parts = split[title]
+            movie = {"kind": "movie", "title": title.strip(), "titles": None, "season": None,
+                     "episode_title": None, "status": "completed"}
+            if title in found:
+                episode = self._episode(*found[title])
+                row.update({k: v if isinstance(v, str) else json.dumps(v) for k, v in episode.items()})
+                if title in guessed:
+                    row["fallback"] = json.dumps(movie)
+            else:
+                row.update(kind="movie", title=title.strip())
+                if len(parts) > 1:
+                    row["fallback"] = json.dumps(self._episode(": ".join(parts[:-1]), None, parts[-1]))
+            row["label"] = title.strip()
+            yield row
+
+    @staticmethod
+    def _episode(show, season, name):
+        parts = show.split(": ")
+        return {"kind": "episode", "title": show, "season": season, "episode_title": name, "status": None,
+                "titles": [": ".join(parts[j:]) for j in range(1, len(parts))]}
+
+
+FORMATS = {"csv": CsvImporter, "json": JsonImporter, "netflix": NetflixImporter}
+
+
+# -- matching episodes by name ------------------------------------------------------------
+
+_NUMBERS = {w: n for n, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+    "sixteen seventeen eighteen nineteen twenty".split())}
+_NUMBERED = re.compile(r"^(?:episode|ep\.?|chapter|part)\s+(\w+)$", re.IGNORECASE)
+
+
+def _name_key(name):
+    """An episode name compared loosely: no accents, case, punctuation or spacing."""
+    name = unicodedata.normalize("NFKD", name or "")
+    name = "".join(c for c in name if not unicodedata.combining(c)).lower().replace("&", " and ")
+    return " ".join(re.findall(r"[a-z0-9]+", name))
+
+
+_LEADING_NUMBER = re.compile(r"^(?:episode|ep\.?|chapter|part)\s+\w+\s*[:.-]\s*(.+)$", re.IGNORECASE)
+
+
+def _name_keys(name):
+    """The ways an episode's name may be given: as it is, and without a leading "Part Four: "."""
+    name = (name or "").strip()
+    stripped = _LEADING_NUMBER.match(name)
+    keys = {_name_key(name), _name_key(stripped.group(1)) if stripped else ""}
+    return keys - {""}
+
+
+def match_episode(name, seasons):
+    """(season, episode) of the episode called ``name`` among ``seasons``, an iterable of (season,
+    {episode number: {"title": ...}}) read in order (so it can fetch lazily); or None. In each
+    season an episode whose name matches wins; failing that, a name that is only a number
+    ("Episode 8", "Chapter Four") is that episode of the season, when it has one."""
+    wanted = _name_keys(name)
+    numbered = _NUMBERED.match((name or "").strip())
+    number = None
+    if numbered:
+        word = numbered.group(1).lower()
+        number = int(word) if word.isdigit() else _NUMBERS.get(word)
+    for season, episodes in seasons:
+        for episode, info in sorted((episodes or {}).items()):
+            if wanted & _name_keys(info.get("title")):
+                return season, episode
+        if number is not None and number in (episodes or {}):
+            return season, number
+    return None
 
 
 def export_text(data, name=None):
@@ -353,34 +528,76 @@ def _resume(kind, tmdb, season, episode, rec, now):
             rec.get("updated_at") or rec.get("watched_at") or now)
 
 
-def apply(store, records, resolve=None, structure=None, now=None):
+def _label(rec):
+    title, year = rec.get("title"), rec.get("year")
+    return "{} ({})".format(title, year) if title and year else title or rec.get("imdb") or rec.get("tvdb") or "?"
+
+
+def apply(store, records, resolve=None, structure=None, episode=None, missed=None, now=None):
     """Merge records into the store; returns counts of what was read and added.
 
     ``resolve(kind, imdb, tvdb, title, year)`` gives the TMDb id of a record that has none
-    (kind "movie" or "tv"). ``structure(tmdb)`` gives a show's ([[season, count], ...],
-    last aired (season, episode)), so a show or season marked completed without its episodes
-    gets every aired episode as a play. Either may be None.
+    (kind "movie" or "tv"); its other "titles" are tried when its title isn't found.
+    ``structure(tmdb)`` gives a show's ([[season, count], ...], last aired (season, episode)),
+    so a show or season marked completed without its episodes gets every aired episode as a
+    play. ``episode(tmdb, season or None, name)`` gives the (season, episode) of an episode
+    known by its name only (match_episode). ``missed(label)`` is told of each title with no
+    TMDb match and each episode whose name isn't found. Any may be None.
     """
     now = now or time.time()
     counts = {"rows": 0, "skipped": 0, "unmatched": 0}
+    episodes = {}
     titles = {}
     plays = []
     progress = []
     completed = []  # (tmdb, season or None, when) of shows/seasons completed as a whole
     lookups = {}
 
+    def find_title(rec):
+        title_kind = "movie" if rec["kind"] == "movie" else "tv"
+        names = [rec.get("title")] + [t for t in rec.get("titles") or [] if t]
+        key = (title_kind, rec.get("imdb"), rec.get("tvdb"), tuple(names), rec.get("year"))
+        if key not in lookups:
+            lookups[key] = ""
+            for i, name in enumerate(names):
+                lookups[key] = resolve(title_kind, rec.get("imdb") if i == 0 else "",
+                                       rec.get("tvdb") if i == 0 else "", name, rec.get("year")) or ""
+                if lookups[key]:
+                    break
+        return lookups[key]
+
+    def identify(rec, report=True):
+        """(rec, its TMDb id): with the episode's number found by its name, or the record's
+        "fallback" (fields read another way) when that one is found and it isn't. The id is ""
+        when the title isn't found; the episode number None when its name isn't."""
+        tmdb = rec.get("tmdb") or (find_title(rec) if resolve else "")
+        found = bool(tmdb)
+        if tmdb and (rec["kind"] == "episode" and rec.get("episode") is None and rec.get("episode_title")
+                     and episode):
+            key = (tmdb, rec.get("season"), rec["episode_title"])
+            if key not in episodes:
+                episodes[key] = episode(*key)
+            if episodes[key]:
+                rec = dict(rec, season=episodes[key][0], episode=episodes[key][1])
+            else:
+                found = False
+        if not found and rec.get("fallback"):
+            other, other_tmdb = identify(dict(rec, fallback=None, **rec["fallback"]), report=False)
+            if other_tmdb and (other["kind"] != "episode" or other.get("episode") is not None):
+                return other, other_tmdb
+        if not found and missed and report:
+            missed(rec.get("label") if rec.get("fallback") else (_label(rec) if not tmdb else "{}{}: {}".format(
+                rec.get("title") or "TMDb {}".format(tmdb),
+                "" if rec.get("season") is None else " S{:02d}".format(rec["season"]), rec["episode_title"])))
+        return rec, tmdb
+
     for rec in records:
         counts["rows"] += 1
-        title_kind = "movie" if rec["kind"] == "movie" else "tv"
-        tmdb = rec.get("tmdb")
-        if not tmdb and resolve:
-            key = (title_kind, rec.get("imdb"), rec.get("tvdb"), rec.get("title"), rec.get("year"))
-            if key not in lookups:
-                lookups[key] = resolve(*key) or ""
-            tmdb = lookups[key]
+        rec, tmdb = identify(rec)
         if not tmdb:
             counts["unmatched"] += 1
             continue
+        title_kind = "movie" if rec["kind"] == "movie" else "tv"
         status = TALLY_STATUSES.get(rec.get("status"))
         meta = {k: rec.get(k) for k in ("imdb", "tvdb", "title", "year", "poster")}
         if rec["kind"] in ("season", "episode") and not rec.get("show_details"):
@@ -465,26 +682,22 @@ def _state(store):
     return titles, plays, resume
 
 
-def preview(store, records, resolve=None, structure=None, now=None):
+def preview(store, records, resolve=None, structure=None, episode=None, now=None):
     """What importing records would do, worked out on a copy of the store (store.copy): the
     store itself is not changed. Returns (counts, as apply's, and details): details are lists
     of what would change, each sorted by its label:
         titles  [(label, "watchlist" / "in progress" / "watched", was or None)]
         plays   [(label, plays added)]           movies and episodes ("Show S01E02")
         resume  [(label, position, duration)]
-        unmatched [label]                       entries with no TMDb id that couldn't be matched
+        unmatched [label]                       entries with no TMDb id that couldn't be matched,
+                                                and episodes whose name wasn't found
     """
     copy = store.copy()
     try:
         before = _state(copy)
         unmatched = []
-
-        def matched(kind, imdb, tvdb, title, year):
-            found = resolve(kind, imdb, tvdb, title, year) if resolve else ""
-            if not found:
-                unmatched.append("{} ({})".format(title, year) if title and year else title or imdb or tvdb or "?")
-            return found
-        counts = apply(copy, records, resolve=matched, structure=structure, now=now)
+        counts = apply(copy, records, resolve=resolve or (lambda *args: ""), structure=structure,
+                       episode=episode, missed=unmatched.append, now=now)
         after = _state(copy)
         names = copy.names()
     finally:

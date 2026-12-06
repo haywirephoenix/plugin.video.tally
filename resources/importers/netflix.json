@@ -1,0 +1,20 @@
+{
+    "id": "netflix",
+    "name": "Netflix",
+    "description": "Netflix viewing history (NetflixViewingHistory.csv, from Account, Profile, Viewing activity): movies and episodes watched, by title and date. Episodes are found on TMDb by their names, so a TMDb key is needed.",
+    "format": "netflix",
+    "extensions": [".csv"],
+    "detect": ["Title", "Date"],
+    "show_details": true,
+    "fields": {
+        "kind": "kind",
+        "title": "title",
+        "titles": {"column": "titles", "convert": "json"},
+        "season": {"column": "season", "convert": "int"},
+        "episode_title": "episode_title",
+        "label": "label",
+        "fallback": {"column": "fallback", "convert": "json"},
+        "status": {"column": "kind", "map": {"movie": "completed"}},
+        "watched_at": {"column": "watched_at", "convert": "time"}
+    }
+}

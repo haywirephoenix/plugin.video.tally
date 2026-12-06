@@ -74,6 +74,19 @@ def _structure(tmdb_id):
     return [[s["season"], s["episodes"]] for s in info["seasons"]], info.get("last_aired")
 
 
+def _episode(tmdb_id, season, name):
+    """(season, episode) of a show's episode called ``name``: in ``season`` first, then the
+    show's others (specials last). Seasons are fetched only as far as needed."""
+    def seasons():
+        if season is not None:
+            yield season, tmdb.season_episodes(tmdb_id, season)
+        info = tmdb.show_info(tmdb_id) or {}
+        numbers = [s["season"] for s in info.get("seasons") or [] if s["season"] != season]
+        for number in sorted(numbers, key=lambda n: (n == 0, n)):
+            yield number, tmdb.season_episodes(tmdb_id, number)
+    return importers.match_episode(name, seasons())
+
+
 def run(router):
     dialog = xbmcgui.Dialog()
     found = {key: importers.create(d) for key, d in importers.definitions(*_folders()).items()}
@@ -102,8 +115,8 @@ def run(router):
     importer = choices[0]
     test = router.params.get("test") == "1"
     if not tmdb.enabled() and not dialog.yesno(
-            common.ADDON_NAME, "There is no TMDb key in Tally settings, so titles without a TMDb id "
-            "and whole shows marked watched can't be imported.\n\n{} anyway?".format("Test" if test else "Import"),
+            common.ADDON_NAME, "There is no TMDb key in Tally settings, so titles without a TMDb id, "
+            "episodes known only by name and whole shows marked watched can't be imported.\n\n{} anyway?".format("Test" if test else "Import"),
             nolabel="Cancel", yeslabel="Test" if test else "Import"):
         return
 
@@ -120,7 +133,8 @@ def run(router):
     try:
         records = list(importer.records(text))
         progress.update(20, message="{} entries read".format(len(records)))
-        options = dict(resolve=resolve if tmdb.enabled() else None, structure=_structure if tmdb.enabled() else None)
+        options = {name: hook if tmdb.enabled() else None
+                   for name, hook in (("resolve", resolve), ("structure", _structure), ("episode", _episode))}
         if test:
             counts, details = importers.preview(common.store(), records, **options)
         else:
