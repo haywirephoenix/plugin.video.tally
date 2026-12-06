@@ -3,15 +3,18 @@ With test=1 (Test import) it is merged into a copy of the store instead, and wha
 shown: nothing is saved."""
 
 import os
+import time
 import urllib.parse
 import urllib.request
 
+import xbmc
 import xbmcgui
 import xbmcvfs
 
-from . import common, importers, tmdb
+from . import common, importers, tmdb, upload
 
 MAX_DOWNLOAD = 64 * 1024 * 1024
+UPLOAD_SECONDS = 15 * 60  # how long the page for sending an export from a phone stays open
 REPORT_LINES = 300  # per section of a Test import's report
 
 
@@ -43,12 +46,14 @@ def _choose_source(router, dialog, masks):
     """(where, text) of the export to import, from the params, a file or a URL; None when cancelled."""
     url = router.params.get("url")
     if not url:
-        picked = dialog.select("Import from", ["A file", "A URL"])
+        picked = dialog.select("Import from", ["A file", "A URL", "A phone or computer (send it from a browser)"])
         if picked < 0:
             return None
         if picked == 0:
             path = dialog.browse(1, "Choose an export to import", "files", "|".join(masks))
             return (path, _read(path)) if path else None
+        if picked == 2:
+            return _receive(masks)
         url = dialog.input("URL of the export", common.setting("import_url")).strip()
         if not url:
             return None
@@ -61,6 +66,41 @@ def _choose_source(router, dialog, masks):
         return url, _download(url)
     finally:
         progress.close()
+
+
+def _receive(masks):
+    """(where, text) of an export sent from a phone or computer's browser (upload.Receiver),
+    while a dialog shows the address to open; None when cancelled or none arrives in time."""
+    receiver = upload.Receiver(port=upload.PORT, accept=masks, max_bytes=MAX_DOWNLOAD)
+    try:
+        receiver.start()
+    except OSError as exc:
+        raise ValueError("couldn't open the page to send it from ({})".format(exc))
+    try:
+        address = xbmc.getInfoLabel("Network.IPAddress")
+        if not address or address.startswith("127."):
+            raise ValueError("this device has no network address")
+        text = ("On a phone or computer on the same network, open[CR][B]{}[/B][CR]"
+                "and send the export from there.").format(receiver.url(address))
+        progress = xbmcgui.DialogProgress()
+        progress.create("Import from a phone or computer", text)
+        monitor = xbmc.Monitor()
+        end = time.time() + UPLOAD_SECONDS
+        try:
+            while not monitor.abortRequested() and not progress.iscanceled() and not receiver.received:
+                left = end - time.time()
+                if left <= 0:
+                    break
+                progress.update(int(100 * left / UPLOAD_SECONDS), text)
+                monitor.waitForAbort(0.5)
+        finally:
+            progress.close()
+    finally:
+        receiver.stop()
+    if not receiver.received:
+        return None
+    name, data = receiver.received
+    return "sent from a browser: {}".format(name), importers.export_text(data, name)
 
 
 def _resolve(kind, imdb, tvdb, title, year):

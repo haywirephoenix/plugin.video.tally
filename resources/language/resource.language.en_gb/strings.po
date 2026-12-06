@@ -187,7 +187,7 @@ msgid "Import watch history"
 msgstr ""
 
 msgctxt "#30261"
-msgid "Merge an export from another tracker (Floppy CSV, Trakt JSON or zip, Netflix viewing history CSV), from a file or a URL, into Tally: watchlist, watched movies and episodes, resume points. Importing the same file again adds nothing new."
+msgid "Merge an export from another tracker (Floppy CSV, Trakt JSON or zip, Netflix viewing history CSV), from a file, a URL or a phone or computer (a page to send it from opens on the network), into Tally: watchlist, watched movies and episodes, resume points. Importing the same file again adds nothing new."
 msgstr ""
 
 msgctxt "#30262"
